@@ -424,12 +424,28 @@ function back(){
   sheet.close()
   lobby()
 }
+function kickButton(player,index){
+  if(seat!==0||!index||player.bot||g.mode!=='room'||g.phase==='end')return ''
+  return btn(tr('踢出','Remove'),'kickPlayer('+index+','+g.v+')','red')
+}
+function kickPlayer(index,version){
+  if(lock)return tip(tr('正在同步，请稍后重试','Syncing. Try again shortly.'))
+  if(g.v!==version||!kickButton(g.p[index],index))return
+  const name=g.p[index].name
+  const note=g.phase==='wait'?tr('旧邀请链接将失效。','Old invite links will expire.'):
+    tr('电脑将接管该席位。','A computer will take over.')
+  if(confirm(tr('将 '+name+' 移出房间？','Remove '+name+' from the room?')+' '+note))sync('kick:'+index)
+}
 function settings(){
   pop(tr('对局设置','Game settings'),
     btn(muted?tr('开启音效','Unmute'):tr('关闭音效','Mute'),'muted=!muted;stopVoice();settings()')+
     btn(japanese?tr('关闭日语语音','Disable Japanese voice'):tr('开启日语语音','Enable Japanese voice'),'toggleJapanese()')+
     btn(fast?tr('恢复原速','Normal speed'):tr('快速动画','Fast animation'),'fast=!fast;settings()')+
     btn(tr('规则','Rules'),'form(false)')+languageButton()+
+    (g.mode==='room'&&seat===0?g.p.map((player,i)=>{
+      const button=kickButton(player,i)
+      return button?'<div class="row"><span>P'+(i+1)+' '+playerName(player)+'</span>'+button+'</div>':''
+    }).join(''):'')+
     btn(tr('返回大厅','Back to lobby'),'back()','fill'))
 }
 function human(){return g.mode==='local'?!g.p[g.t].bot:g.t===seat}
@@ -504,7 +520,7 @@ function draw(){
     const humans=g.r.seats-g.r.cpu
     app.innerHTML='<section class="cover">'+sky+'<div class="title"><small>'+tr('好友房间','Online room')+'</small><h1>'+g.code+
       '</h1></div></section><aside><div class="row"><h2>'+tr('等待好友加入','Waiting for players')+'</h2>'+languageButton()+
-      '<small id="net" role="status"></small></div>'+p.map(v=>'<div>'+face(v.id)+'　'+playerName(v)+'</div>').join('')+
+      '<small id="net" role="status"></small></div>'+p.map((v,i)=>'<div class="row"><span>'+face(v.id)+' P'+(i+1)+' '+playerName(v)+'</span>'+kickButton(v,i)+'</div>').join('')+
       '<p>'+p.length+' / '+humans+tr(' 位真人　另有 ',' human players · ')+g.r.cpu+tr(' 位电脑',' AI')+'</p>'+
       (seat===0?btn(tr('复制私人邀请链接','Copy private invite'),'copyInvite()','fill'):'')+'<nav>'+
       btn(tr('规则','Rules'),'form(false)')+btn(tr('大厅','Lobby'),'back()')+
@@ -534,7 +550,7 @@ function draw(){
     tr('第 '+g.round+' 轮','Round '+g.round)+'</strong><span>'+(g.code||tr('本机','Local'))+
     '</span><small id="net"></small><span id="timer"></span>'+btn(tr('设置','Settings'),'settings()')+'</div><div class="players">'+
     p.map((v,k)=>'<button class="player '+(k===t?'current ':'')+(v.out?'out':'')+'" onclick="assets('+k+')">'+face(v.id)+
-      '<div>P'+(k+1)+' '+playerName(v)+(v.jail?' 🔒':'')+'<small>'+
+      '<div>P'+(k+1)+' '+playerName(v)+(v.bot?tr(' · 电脑',' · AI'):'')+(v.jail?' 🔒':'')+'<small>'+
       (v.out?tr('破产','Bankrupt'):'¥'+v.m+' · '+owned(g,k).length+tr(' 地',' lots'))+'</small></div></button>').join('')+
     '</div><div class="news"><b>'+playerName(u)+(human()?tr(' · 操作中',' · Your turn'):'')+'</b><br>'+info+'</div><nav>'+
     btn(tr('建房','Build'),'assets()')+btn(tr('银行','Bank'),'assets(me(),true)')+btn(tr('交易','Trade'),'tradeList()')+
@@ -623,7 +639,8 @@ const networkMessages = {
   code: ['请输入六位数字房间码。', 'Enter a six-digit room code.'],
   missing: ['房间不存在或已过期，请检查房间码。', 'Room unavailable or expired. Check the room code.'],
   closed: ['房间已满或已开始。', 'The room is full or the game has started.'],
-  hostOnly: ['只有房主可以开始对局。', 'Only the host can start the game.'],
+  hostOnly: ['仅房主可以操作。', 'Only the host can do that.'],
+  stale: ['对局已更新，请重新选择玩家。','Game changed. Select a player again.'],
   invalidAction: ['操作无效，请检查规则和余额。', 'Action unavailable. Check funds and rules.'],
   busy: ['联机服务繁忙，请稍候重试。', 'The game server is busy. Try again shortly.'],
   unavailable: ['联机服务暂不可用，请稍后重试。', 'The game server is unavailable. Try again shortly.'],
@@ -770,14 +787,28 @@ async function sync(a) {
     const result = await rpc({ a, key, name:clean(), id:hero, code:snapshot.code, v:snapshot.v })
     if (failures) tip(tr('已恢复连接','Connection restored'))
     failures = 0
+    seat = result.seat
+    if (result.invite) hostInvite = result.invite
     online = result.online
     if (result.g) await show(result.g)
+    if (a.startsWith('kick:')) tip(g.phase==='wait'
+      ? tr('已移出，请重新复制邀请链接','Removed. Copy a new invite link.')
+      : tr('已移出，电脑已接管','Removed. Computer took over.'))
     drawNetworkStatus()
   } catch (err) {
-    if (['missing','identity'].includes(err.code)) {
+    if (err.code === 'identity') {
+      stopNet()
+      lastRoom = null
+      if (read('lastNetV2')?.code === snapshot.code) save('lastNetV2', null)
+      sheet.close()
+      lobby()
+      tip(tr('已被移出房间或席位已失效','Removed from room or seat expired'))
+      return
+    }
+    if (err.code === 'missing') {
       connectionError = err.code
       tip(err.message)
-    } else if (['invalid','hostOnly','invalidAction','rules','code'].includes(err.code)) {
+    } else if (['stale','invalid','hostOnly','invalidAction','rules','code'].includes(err.code)) {
       tip(err.message)
     } else if (++failures === 1) {
       tip(tr('连接中断，正在自动重连','Connection lost. Reconnecting…'))

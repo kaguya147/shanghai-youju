@@ -12,7 +12,7 @@ const ROOT = __dirname
 const ROOM_TTL = 7 * 24 * 60 * 60 * 1000
 const PRESENCE_TTL = 15_000
 const MAX_BODY = 4096
-const ACTION = /^(?:new|join|resume|poll|start|roll|buy|pass|bid|bail|accept|reject|out|(?:build|sell|bank|loan|redeem):(?:[0-9]|[1-3][0-9])|offer:(?:[0-9]|[1-3][0-9]):[0-9]{1,9})$/
+const ACTION = /^(?:kick:[1-5]|new|join|resume|poll|start|roll|buy|pass|bid|bail|accept|reject|out|(?:build|sell|bank|loan|redeem):(?:[0-9]|[1-3][0-9])|offer:(?:[0-9]|[1-3][0-9]):[0-9]{1,9})$/
 const GAME_ERRORS = new Map([
   ['身份无效', 'identity'],
   ['规则错误', 'rules'],
@@ -128,6 +128,31 @@ function createServer({ dbPath = process.env.GAME_DB || path.join(ROOT, 'data', 
         result = { seat: 0, g: JSON.parse(previous.body).g }
       }
     }
+    if (message.a.startsWith('kick:')) {
+      const room = get(message.code)
+      if (!room) throw new ApiError(404, 'missing')
+      if (room.keys[0] !== message.key) throw new ApiError(403, 'hostOnly')
+      const { g, keys } = room
+      const target = Number(message.a.slice(5))
+      if (message.v !== g.v || !keys[target] || g.p[target]?.bot || g.phase === 'end') {
+        throw new ApiError(409, 'stale')
+      }
+      const seen = presence.get(g.code)
+      if (g.phase === 'wait') {
+        keys.splice(target, 1)
+        g.p.splice(target, 1)
+        room.invite = randomBytes(16).toString('hex')
+      } else {
+        keys[target] = null
+        g.p[target].bot = true
+        g.r.cpu++
+      }
+      g.v++
+      save(g.code, room)
+      if (g.phase === 'wait') seen?.splice(target, 1)
+      else if (seen) seen[target] = 0
+      result = { g, seat: 0 }
+    }
     if (!result) {
       try {
         result = request(message, get, save)
@@ -139,7 +164,7 @@ function createServer({ dbPath = process.env.GAME_DB || path.join(ROOT, 'data', 
     }
     const { g, seat } = result
     let invite
-    if (seat === 0 && g.phase === 'wait' && ['new','resume','join'].includes(message.a)) {
+    if (seat === 0 && g.phase === 'wait') {
       const room = get(g.code)
       if (!room.invite) save(g.code, room)
       invite = room.invite
@@ -150,7 +175,7 @@ function createServer({ dbPath = process.env.GAME_DB || path.join(ROOT, 'data', 
     return {
       seat, invite,
       g: message.a === 'poll' && message.v === g.v ? null : g,
-      online: g.p.filter(player => !player.bot).map((_, i) => now - (seen[i] ?? 0) < PRESENCE_TTL),
+      online: g.p.flatMap((player, i) => player.bot ? [] : [now - (seen[i] ?? 0) < PRESENCE_TTL]),
       now,
     }
   }
