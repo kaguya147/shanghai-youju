@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: shanghai-youju
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: node --check server.cjs
+    startCommand: node server.cjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: HOST
+        value: "0.0.0.0"
+      - key: NODE_VERSION
+        value: "24.18.0"
