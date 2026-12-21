@@ -6,13 +6,13 @@ const { mkdirSync, readFileSync } = require('node:fs')
 const path = require('node:path')
 const { gzipSync } = require('node:zlib')
 const { DatabaseSync } = require('node:sqlite')
-const { defaults, request } = require('./engine.js')
+const { defaults, request, migrateBoard } = require('./engine.js')
 
 const ROOT = __dirname
 const ROOM_TTL = 7 * 24 * 60 * 60 * 1000
 const PRESENCE_TTL = 15_000
 const MAX_BODY = 4096
-const ACTION = /^(?:kick:[1-5]|new|join|resume|poll|start|roll|buy|pass|bid|bail|accept|reject|out|(?:build|sell|bank|loan|redeem):(?:[0-9]|[1-3][0-9])|offer:(?:[0-9]|[1-3][0-9]):[0-9]{1,9})$/
+const ACTION = /^(?:kick:[1-5]|(?:marry|court):[0-5]|(?:fund|cashout):(?:[0-9]|1[01])|new|join|resume|poll|start|roll|buy|pass|bid|bail|accept|reject|out|(?:fxbuy|fxsell):[0-2]|(?:invest|build|sell|bank|loan|redeem):(?:[0-9]|[1-3][0-9]|4[0-7])|offer:(?:[0-9]|[1-3][0-9]|4[0-7]):[0-9]{1,9})$/
 const GAME_ERRORS = new Map([
   ['身份无效', 'identity'],
   ['规则错误', 'rules'],
@@ -107,7 +107,10 @@ function createServer({ dbPath = process.env.GAME_DB || path.join(ROOT, 'data', 
     const aliveSince = now - ROOM_TTL
     const get = code => {
       const row = byCode.get(code, aliveSince)
-      return row && JSON.parse(row.body)
+      if (!row) return
+      const room = JSON.parse(row.body)
+      migrateBoard(room.g)
+      return room
     }
     const save = (code, room) => {
       room.invite ??= randomBytes(16).toString('hex')
@@ -125,7 +128,7 @@ function createServer({ dbPath = process.env.GAME_DB || path.join(ROOT, 'data', 
       deleteExpired.run(aliveSince)
       const previous = byHost.get(message.key, aliveSince)
       if (previous) {
-        result = { seat: 0, g: JSON.parse(previous.body).g }
+        result = { seat: 0, g: migrateBoard(JSON.parse(previous.body).g) }
       }
     }
     if (message.a.startsWith('kick:')) {
