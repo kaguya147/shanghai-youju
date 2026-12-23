@@ -2,7 +2,7 @@
 
 const { randomBytes } = require('node:crypto')
 const http = require('node:http')
-const { mkdirSync, readFileSync } = require('node:fs')
+const { mkdirSync, readFileSync, createReadStream, existsSync, statSync } = require('node:fs')
 const path = require('node:path')
 const { gzipSync } = require('node:zlib')
 const { DatabaseSync } = require('node:sqlite')
@@ -225,9 +225,37 @@ function createServer({ dbPath = process.env.GAME_DB || path.join(ROOT, 'data', 
       if (url.pathname === '/' || url.pathname === '/index.html') {
         const compressed = /(?:^|,\s*)gzip(?:\s*[,;]|$)/i.test(req.headers['accept-encoding'] || '') &&
           !/gzip\s*;\s*q=0(?:\.0+)?(?:\s*,|\s*$)/i.test(req.headers['accept-encoding'] || '')
-        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         return serve(req, res, 'text/html; charset=utf-8', compressed ? htmlGzip : html, 'no-cache',
           { Vary: 'Accept-Encoding', ...(compressed && { 'Content-Encoding': 'gzip' }) })
+      }
+      if (/^\/music\/\d{2}\.(mp3|flac)$/.test(url.pathname)) {
+        const file = path.join(ROOT, url.pathname.slice(1))
+        if (!existsSync(file)) throw new ApiError(404, 'missing')
+        const size = statSync(file).size
+        const range = req.headers.range
+        let start = 0, end = size - 1
+        if (range) {
+          const match = /^bytes=(\d+)-(\d*)$/.exec(range)
+          if (match) {
+            start = Number(match[1])
+            end = match[2] ? Math.min(end, Number(match[2])) : end
+          }
+          if (!match || start > end) {
+            res.writeHead(416, { 'Content-Range': 'bytes */' + size })
+            return res.end()
+          }
+          res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + size)
+        }
+        res.writeHead(range ? 206 : 200, {
+          'Content-Type': file.endsWith('.flac') ? 'audio/flac' : 'audio/mpeg',
+          'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1,
+        })
+        if (req.method === 'HEAD') return res.end()
+        const stream = createReadStream(file, { start, end })
+        res.on('close', () => stream.destroy())
+        stream.on('error', () => res.destroy()).pipe(res)
+        return
       }
       const asset = assets.get(url.pathname)
       if (asset) return serve(req, res, 'image/png', asset, 'public, max-age=86400')

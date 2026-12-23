@@ -76,10 +76,10 @@ function addLog(g,zh,en){
   g.logsEn=[en,...(g.logsEn||g.logs)].slice(0,60)
   g.logs=[zh,...g.logs].slice(0,60)
 }
-const rnd=n=>Math.floor(Math.random()*n),owned=(g,j)=>names.map((_,i)=>i).filter(i=>g.h[i]?.o===j)
+const rnd=n=>Math.floor(Math.random()*n),owned=(g,j)=>names.map((_,i)=>i).filter(i=>household(g,j,g.h[i]?.o))
 const stages=['空地','1 栋房','2 栋房','3 栋房','4 栋房','红旅馆'],rates=[.2,.45,.8,1.15,1.6,2.4]
 function rent(g,i,l=g.h[i]?.l||0){
-let b=g.h[i],n=sets[zone(i)].filter(x=>g.h[x]&&g.h[x].o===b?.o).length
+let b=g.h[i],n=sets[zone(i)].filter(x=>household(g,b?.o,g.h[x]?.o)).length
 if(b?.pledge&&g.r.freeze)return 0
 return zone(i)===8?400*2**Math.max(0,n-1):Math.round(price(i)*rates[l]*(g.r.double&&n===3?2:1))}
 // Stable holding indexes. All amounts are simulated game currency per unit.
@@ -114,49 +114,20 @@ function clearMarriage(g,j){
   if(partner!=null)delete g.p[partner].spouse
   delete g.p[j].spouse
 }
+// Each balance is a ledger entry. Both spouses can spend their combined cash.
+function cash(g,player){
+  return player.m+(g.p[player.spouse]?.m||0)
+}
+function household(g,a,b){
+  return a!=null&&b!=null&&(a===b||g.p[a].spouse===b)
+}
+function halfCash(amount){
+  return Math.floor(Math.round(amount*100)/2)/100
+}
 function divorce(g,j){
-  const k=g.p[j].spouse
-  const pair=rnd(2)?[j,k]:[k,j]
-  const total=worth(g,j)+worth(g,k)
-  const remaining=[Math.floor(total/2),Math.ceil(total/2)]
-  const items=[]
-  for(const id of pair){
-    const player=g.p[id]
-    for(const [field,prices] of [['units',markets.map((_,i)=>exitValue(g,i))],['funds',funds.map(()=>1000)]]){
-      const counts=player[field]||[]
-      player[field]=prices.map(()=>0)
-      counts.forEach((count,index)=>{
-        for(let n=0;n<count;n++)items.push({value:prices[index],give:who=>g.p[who][field][index]++})
-      })
-    }
-  }
-  g.h.forEach((lot,i)=>{
-    if(!lot)return
-    if(pair.includes(lot.o)){
-      if(pair.includes(lot.investor))delete lot.investor
-      const value=price(i)*(1+lot.l/2-(lot.pledge?0.5:0)-(lot.investor!=null?0.25:0))
-      items.push({value,give:who=>lot.o=who,sell:()=>{
-        if(lot.investor!=null)g.p[lot.investor].m+=price(i)/4
-        g.h[i]=null
-      }})
-    }else if(pair.includes(lot.investor)){
-      items.push({value:price(i)/4,give:who=>lot.investor=who,sell:()=>{
-        delete lot.investor
-
-      }})
-    }
-  })
-  // Allocate in random order. Convert indivisible surplus to its settlement value.
-  while(items.length){
-    const item=items.splice(rnd(items.length),1)[0]
-    let side=rnd(2)
-    if(remaining[side]<item.value)side=1-side
-    if(remaining[side]>=item.value){
-      item.give(pair[side])
-      remaining[side]-=item.value
-    }else item.sell?.()
-  }
-  pair.forEach((id,index)=>g.p[id].m=remaining[index])
+  const player=g.p[j],partner=g.p[player.spouse],total=cash(g,player)
+  player.m=halfCash(total)
+  partner.m=Math.round((total-player.m)*100)/100
   clearMarriage(g,j)
 }
 function targets(g){
@@ -173,29 +144,35 @@ function moveMarkets(game){
     return Math.min(base*2,Math.max(base/2,next))
   })
 }
-function portfolio(game,j){
-  const foreign=(game.p[j].funds||[]).reduce((sum,count)=>sum+count*1000,0)+markets.reduce((sum,_,k)=>sum+exitValue(game,k)*(game.p[j].units?.[k]||0),0)
-  return game.h.reduce((total,lot,i)=>{
-    if(lot?.investor==null)return total
-    const share=price(i)/4
-    return total+(lot.investor===j?share:lot.o===j?-share:0)
-  },foreign)
-}
 function canInvest(game,i){
   const lot=game.h[i]
-  return game.phase==='roll'&&lot&&lot.o!==game.t&&!lot.pledge&&lot.investor==null
+  return game.phase==='roll'&&lot&&!household(game,lot.o,game.t)&&!lot.pledge&&lot.investor==null
 }
 function payRent(game,i){
   const lot=game.h[i],payer=game.p[game.t],amount=rent(game,i)
   const dividend=lot.investor==null?0:Math.floor(amount/4)
   if(dividend)game.p[lot.investor].m+=dividend
   payer.m-=amount
-  game.p[lot.o].m+=amount-dividend
+  const owner=game.p[lot.o], net=amount-dividend
+  const partnerShare=owner.spouse==null?0:halfCash(net)
+  owner.m+=net-partnerShare
+  if(partnerShare)game.p[owner.spouse].m+=partnerShare
   game.credit=lot.o
-  game.rentSplit=dividend&&lot.investor!==game.t?{investor:lot.investor,amount,dividend}:null
+  game.rentSplit=dividend&&!household(game,lot.investor,game.t)?{investor:lot.investor,amount,dividend}:null
   return {amount,dividend}
 }
-const worth=(g,j)=>g.p[j].out?0:g.p[j].m+portfolio(g,j)+owned(g,j).reduce((s,i)=>s+price(i)*(1+g.h[i].l/2-(g.h[i].pledge?.5:0)),0)
+function worth(g,j){
+  const player=g.p[j]
+  if(player.out)return 0
+  const land=owned(g,j).reduce((sum,i)=>{
+    const lot=g.h[i]
+    return sum+price(i)*(1+lot.l/2-(lot.pledge?0.5:0)-(lot.investor!=null?0.25:0))
+  },0)
+  const investments=(player.funds||[]).reduce((sum,n)=>sum+n*1000,0)+
+    markets.reduce((sum,_,k)=>sum+exitValue(g,k)*(player.units?.[k]||0),0)+
+    g.h.reduce((sum,lot,i)=>sum+(lot?.investor===j?price(i)/4:0),0)
+  return (cash(g,player)+land)/(player.spouse==null?1:2)+investments
+}
 function person(name,id,bot,r){return {name,id,bot,m:r.cash,pos:0,jail:0,out:false}}
 function create(r,name,id,mode,code){
 let p=[person(name,id,false,r)]
@@ -203,17 +180,17 @@ for(let k=1;k<(mode==='room'?1:r.seats);k++){let z=(id+k)%6;p.push(person(roles[
 return {p,r,mode,code,h:Array(names.length).fill(null),logs:[],phase:mode==='room'?'wait':'roll',t:0,round:1,v:1,start:Date.now(),stamp:Date.now(),pot:0,streak:0}}
 function action(g,i){
 let b=g.h[i],u=g.p[g.t],r=g.r,a=[],p=price(i),l=b?.l
-if(b?.o!==g.t||!['roll','debt'].includes(g.phase))return a
-let street=sets[zone(i)].map(x=>g.h[x]),all=street.every(x=>x?.o===g.t),mine=street.filter(x=>x?.o===g.t),open=zone(i)===8||mine.every(x=>!x.l)
-if(b.pledge){let n=Math.round(p/2*(1+r.interest/100));if(u.m>=n)a.push(['redeem','赎回',-n]);return a}
+if(!household(g,b?.o,g.t)||!['roll','debt'].includes(g.phase))return a
+let street=sets[zone(i)].map(x=>g.h[x]),all=street.every(x=>household(g,x?.o,g.t)),mine=street.filter(x=>household(g,x?.o,g.t)),open=zone(i)===8||mine.every(x=>!x.l)
+if(b.pledge){let n=Math.round(p/2*(1+r.interest/100));if(cash(g,u)>=n)a.push(['redeem','赎回',-n]);return a}
 if(zone(i)!==8){
-if(g.phase==='roll'&&(!r.full||all)&&!mine.some(x=>x.pledge)&&l<5&&u.m>=p/2&&(!r.even||mine.every(x=>x.l>=l)))a.push(['build',l===4?'升级旅馆':'建第 '+(l+1)+' 栋房',-p/2])
+if(g.phase==='roll'&&(!r.full||all)&&!mine.some(x=>x.pledge)&&l<5&&cash(g,u)>=p/2&&(!r.even||mine.every(x=>x.l>=l)))a.push(['build',l===4?'升级旅馆':'建第 '+(l+1)+' 栋房',-p/2])
 if(l&&(!r.even||mine.every(x=>x.l<=l)))a.push(['sell',l===5?'旅馆退回四栋房':'出售一栋房',Math.floor(p*r.resale/200)])}
 if(open&&r.loan)a.push(['loan','抵押',p/2])
 if(!l&&(!r.full||open))a.push(['bank','售回银行',p/2-(b.investor==null?0:p/4)])
 return a}
 function finishMarketSettlement(g){
-  const debtor=g.p.findIndex(player=>!player.out&&player.m<0)
+  const debtor=g.p.findIndex(player=>!player.out&&player.m<0&&cash(g,player)<0)
   if(debtor>=0){
     g.t=debtor
     g.phase='debt'
@@ -253,7 +230,7 @@ do{
 }while(g.p[g.t].out)}
 function act(g,a){
 let [cmd,x,y]=a.split(':'),i=Number(x),j=g.t,u=g.p[j],p=g.p,r=g.r,h=g.h,b=h[i],log=(zh,en)=>addLog(g,u.name+' · '+zh,englishName(u)+' · '+en)
-const end=()=>{if(u.m<0)g.phase='debt';else next(g)}
+const end=()=>{if(cash(g,u)<0)g.phase='debt';else next(g)}
 const jail=()=>{u.pos=12;u.jail=1;g.extra=false;log('进入监狱','Went to jail');next(g)}
 if(g.phase==='wait'){if(cmd==='start'&&p.length===r.seats-r.cpu){while(p.length<r.seats&&p.filter(v=>v.bot).length<r.cpu){let id=roles.findIndex((_,k)=>!p.some(v=>v.id===k));p.push(person(roles[id],id,true,r))}g.start=Date.now();g.phase='roll'}return}
 if(g.phase==='marry'||g.phase==='court'){
@@ -268,7 +245,7 @@ if(g.phase==='marry'||g.phase==='court'){
     u.m+=666
     p[i].m-=666
     log('向'+p[i].name+'索赔 +666','Claim against '+englishName(p[i])+' +666')
-    if(p[i].m<0){
+    if(cash(g,p[i])<0){
       g.credit=j
       g.courtTurn=j
       g.t=i
@@ -285,33 +262,33 @@ if(cmd==='accept'){if(h[q.i].investor===q.from)delete h[q.i].investor;h[q.i].o=q
 g.t=q.from;g.phase='roll';return}
 if(g.phase==='auction'){
 let q=g.sale
-if(cmd==='bid'&&u.m>=q.n+100){q.n+=100;q.top=j;log('出价 '+q.n,'Bid '+q.n)}
+if(cmd==='bid'&&cash(g,u)>=q.n+100){q.n+=100;q.top=j;log('出价 '+q.n,'Bid '+q.n)}
 else if(cmd==='pass')q.left=q.left.filter(k=>k!==j)
 else return
-let choices=q.left.filter(k=>k!==q.top&&p[k].m>=q.n+100)
+let choices=q.left.filter(k=>k!==q.top&&cash(g,p[k])>=q.n+100)
 if(choices.length){do g.t=(g.t+1)%p.length;while(!choices.includes(g.t));return}
 if(q.top>=0){h[q.i]={o:q.top,l:0};p[q.top].m-=q.n;addLog(g,p[q.top].name+' 拍得'+names[q.i]+' −'+q.n,englishName(p[q.top])+' won '+namesEn[q.i]+' −'+q.n)}
 g.t=q.from;next(g);return}
 if(g.phase==='buy'){
 i=u.pos
-if(cmd==='buy'&&u.m>=price(i)){u.m-=price(i);h[i]={o:j,l:0};log('买下'+names[i]+' −'+price(i),'Bought '+namesEn[i]+' −'+price(i))}
+if(cmd==='buy'&&cash(g,u)>=price(i)){u.m-=price(i);h[i]={o:j,l:0};log('买下'+names[i]+' −'+price(i),'Bought '+namesEn[i]+' −'+price(i))}
 else if(cmd==='pass'){
-let left=p.map((_,k)=>k).filter(k=>k!==j&&!p[k].out&&p[k].m>=100)
+let left=p.map((_,k)=>k).filter(k=>k!==j&&!p[k].out&&cash(g,p[k])>=100)
 if(r.auction&&left.length){g.sale={i,from:j,n:0,top:-1,left};g.t=left[0];g.phase='auction';return}}
 else return
 next(g);return}
 if(!['roll','debt'].includes(g.phase))return
 if((cmd==='fund'||cmd==='cashout')&&Number.isInteger(i)&&funds[i]){
   const buy=cmd==='fund', count=u.funds?.[i]||0
-  if(buy?(g.phase!=='roll'||u.m<1000||count>=5):!count)return
+  if(buy?(g.phase!=='roll'||cash(g,u)<1000||count>=5):!count)return
   u.funds??=funds.map(()=>0)
   u.funds[i]+=buy?1:-1
   u.m+=buy?-1000:1000
   log(funds[i][0]+(buy?' 买入 −1000':' 赎回 +1000'),funds[i][1]+(buy?' bought −1000':' sold +1000'))
-  if(g.phase==='debt'&&u.m>=0)next(g)
+  if(g.phase==='debt'&&cash(g,u)>=0)next(g)
   return
 }
-if(cmd==='invest'&&canInvest(g,i)&&u.m>=price(i)/4){
+if(cmd==='invest'&&canInvest(g,i)&&cash(g,u)>=price(i)/4){
   const cost=price(i)/4
   b.investor=j
   u.m-=cost
@@ -323,13 +300,13 @@ if((cmd==='fxbuy'||cmd==='fxsell')&&Number.isInteger(i)&&markets[i]){
   const buying=cmd==='fxbuy'
   const cost=buying?quote(g,i):exitValue(g,i)
   const held=u.units?.[i]||0
-  if(buying?(g.phase!=='roll'||u.m<cost||held>=20):!held)return
+  if(buying?(g.phase!=='roll'||cash(g,u)<cost||held>=20):!held)return
   u.units??=[0,0,0]
   u.units[i]+=buying?1:-1
   u.m+=buying?-cost:cost
   const detail=markets[i][0]+' '+(buying?'−':'+')+cost
   log((buying?'海外买入 ':'海外卖出 ')+detail,(buying?'Bought ':'Sold ')+detail)
-  if(g.phase==='debt'&&u.m>=0)next(g)
+  if(g.phase==='debt'&&cash(g,u)>=0)next(g)
   return
 }
 let opt=action(g,i).find(v=>v[0]===cmd)
@@ -340,9 +317,16 @@ u.m+=opt[2];if(cmd==='build')b.l++;if(cmd==='sell')b.l--;if(cmd==='bank'){
 }
 if(cmd==='loan'||cmd==='redeem')b.pledge=cmd==='loan'
 let amount=(opt[2]>0?'+':'')+opt[2]
-log(names[i]+' '+opt[1]+' '+amount,namesEn[i]+' · '+({build:b?.l===5?'Upgraded to a hotel':'Built a house',sell:'Sold a building',bank:'Sold to the bank',loan:'Mortgaged',redeem:'Redeemed'})[cmd]+' '+amount);if(g.phase==='debt'&&u.m>=0)next(g);return}
+log(names[i]+' '+opt[1]+' '+amount,namesEn[i]+' · '+({build:b?.l===5?'Upgraded to a hotel':'Built a house',sell:'Sold a building',bank:'Sold to the bank',loan:'Mortgaged',redeem:'Redeemed'})[cmd]+' '+amount);if(g.phase==='debt'&&cash(g,u)>=0)next(g);return}
 if(g.phase==='debt'){
-if(cmd==='out'){if(g.credit!=null){
+if(cmd==='out'){
+  // Settle the joint wallet once before the debtor leaves the household.
+  if(u.spouse!=null){
+    u.m=cash(g,u)
+    p[u.spouse].m=0
+    clearMarriage(g,j)
+  }
+  if(g.credit!=null){
   const split=g.rentSplit
   const loss=split?split.dividend-Math.floor(Math.max(0,split.amount+u.m)/4):0
   if(loss)p[split.investor].m-=loss
@@ -350,9 +334,9 @@ if(cmd==='out'){if(g.credit!=null){
 }
 for(const lot of h)if(lot?.investor===j)delete lot.investor
 owned(g,j).forEach(k=>h[k]=null);u.m=0;u.out=true;clearMarriage(g,j);log('破产离场','Went bankrupt');next(g)}return}
-if(cmd==='offer'&&r.trade&&!g.offered&&b&&b.o!==j&&!b.pledge&&Number.isSafeInteger(+y)&&+y>0&&+y<=u.m&&(zone(i)===8||sets[zone(i)].every(k=>!h[k]?.l))){
+if(cmd==='offer'&&r.trade&&!g.offered&&b&&!household(g,b.o,j)&&!b.pledge&&Number.isSafeInteger(+y)&&+y>0&&+y<=cash(g,u)&&(zone(i)===8||sets[zone(i)].every(k=>!h[k]?.l))){
 g.offer={i,n:+y,from:j};g.t=b.o;g.offered=true;g.phase='trade';log('求购'+names[i]+' ¥'+y,'Offered ¥'+y+' for '+namesEn[i]);return}
-if(cmd==='bail'&&u.jail&&r.bail&&u.m>=500){u.m-=500;u.jail=0;log('保释 −500','Posted bail −500');return}
+if(cmd==='bail'&&u.jail&&r.bail&&cash(g,u)>=500){u.m-=500;u.jail=0;log('保释 −500','Posted bail −500');return}
 if(cmd!=='roll')return
 g.credit=null;g.rentSplit=null;g.event=null;g.card=null;g.eventEn=null;g.dice=[1+rnd(6),1+rnd(6)];g.lastRoll=g.v+1;let [d,e]=g.dice,s=d+e
 g.motion={j,from:u.pos,steps:0}
@@ -377,8 +361,8 @@ if([8,26,41,47].includes(i)){
     g.card=37
     const married=u.spouse!=null
     if(married)divorce(g,j)
-    g.event=married?'离婚 · 随机平分财产，分得 ¥'+worth(g,j):'单身 · 无需分割财产'
-    g.eventEn=married?'Divorce · your half ¥'+worth(g,j):'Single · no split'
+    g.event=married?'离婚 · 平分共同现金，每人约 ¥'+u.m:'单身 · 无需分割财产'
+    g.eventEn=married?'Divorce · your cash share ¥'+u.m:'Single · no split'
   }else if(i===41){
     g.card=38
     g.event='法院 · 选择一人索赔 ¥666'
@@ -387,7 +371,7 @@ if([8,26,41,47].includes(i)){
     return
   }else{
     g.card=39
-    const prize=rnd(6001)
+    const prize=rnd(2001)
     u.m+=prize
     g.event='彩票奖金 +'+prize
     g.eventEn='Lottery +'+prize
@@ -399,7 +383,7 @@ if([8,26,41,47].includes(i)){
 if(i===36){jail();return}
 if(price(i)){
 if(!b){g.phase='buy';return}
-if(b.o!==j){const {amount,dividend}=payRent(g,i)
+if(!household(g,b.o,j)){const {amount,dividend}=payRent(g,i)
 const detail=dividend?' · '+p[b.investor].name+' +'+dividend:''
 log(names[i]+' 租金 '+amount+detail,namesEn[i]+' rent '+amount+detail)}}
 else if(i===24&&r.pool){u.m+=g.pot;log('停车奖励 +'+g.pot,'Parking jackpot +'+g.pot);g.pot=0}
@@ -439,12 +423,12 @@ if(['marry','court'].includes(g.phase)){
 }
 if(g.phase==='debt'&&u.funds?.some(Boolean))return 'cashout:'+u.funds.findIndex(Boolean)
 if(g.phase==='trade')return !timeout&&g.offer.n>=price(g.offer.i)*(1+l*.25)?'accept':'reject'
-if(g.phase==='auction')return !timeout&&g.sale.n+100<=Math.min(u.m,price(g.sale.i)*(.65+.25*l))?'bid':'pass'
-if(g.phase==='buy')return !timeout&&u.m>=price(u.pos)+[2000,700,100][l]?'buy':'pass'
+if(g.phase==='auction')return !timeout&&g.sale.n+100<=Math.min(cash(g,u),price(g.sale.i)*(.65+.25*l))?'bid':'pass'
+if(g.phase==='buy')return !timeout&&cash(g,u)>=price(u.pos)+[2000,700,100][l]?'buy':'pass'
 let a=owned(g,j).flatMap(i=>action(g,i).map(v=>[v[0]+':'+i,v[2]]))
 if(g.phase==='debt'&&u.units?.some(Boolean))return 'fxsell:'+u.units.findIndex(Boolean)
 if(g.phase==='debt')return a.find(v=>v[1]>=0)?.[0]||'out'
-if(!timeout&&u.m>3000){let step=a.find(v=>/build|redeem/.test(v[0]));if(step)return step[0]}
+if(!timeout&&cash(g,u)>3000){let step=a.find(v=>/build|redeem/.test(v[0]));if(step)return step[0]}
 return 'roll'}
 function due(g){
 if(['wait','end'].includes(g.phase))return ''
